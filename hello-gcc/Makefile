@@ -29,8 +29,9 @@ lda2sav:	lda2sav.c
 %.lda:	%.out
 	bin2load -v -a -f $< -o $@
 
-hello.sav:	hello.lda
-	./lda2sav -v -o $@ $<
+# high limit (SAV word 050) = the address of `end`, so that .bss is included
+hello.sav:	hello.lda hello.out lda2sav
+	./lda2sav -v -H 0x$$(pdp11-aout-nm hello.out | awk '$$3 == "end" {print $$1}') -o $@ $<
 
 hello2.sav:	hello2.lda
 	./lda2sav -v -o $@ $<
