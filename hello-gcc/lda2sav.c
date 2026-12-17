@@ -34,10 +34,13 @@ static char*    prog = NULL;
 static char*    lda_fn = NULL;
 static char*    sav_fn = NULL;
 static int      verbose = 0;
+static long     opt_sp = 01000;   /* -s: initial SP (word 042), RT-11 default is 01000 */
+static long     opt_base = 01000; /* -b: load address of an a.out input (its header has none) */
+static long     opt_high = 0;     /* -H: program high limit (word 050), e.g. the address of `end` incl. .bss */
 
 void usage()
 {
-    fprintf(stderr, "Usage: %s -o file.sav file.lda\n", prog);
+    fprintf(stderr, "Usage: %s [-v] [-s sp] [-H high] [-b base] -o file.sav file.lda|file.out\n", prog);
 	exit(1);
 }
 
@@ -69,19 +72,32 @@ int main(int argc, char** argv)
     static uint8_t     buf[65536];
     uint8_t            *bmap = buf + 0360;
     uint16_t           *sav_hdr = (uint16_t*)buf;
-    int                 sav_size = 512;
+    int                 sav_size = 0;
+    int                 hi = 0;         /* end of the highest loaded byte */
+    int                 start, high;
+    int                 is_aout = 0;
+    uint16_t            ah[8];          /* a.out header: magic text data bss syms entry - flag */
     int         blk_n, blk_f, blk_r;
     int         idx;
 
     memset(buf, 0, sizeof(buf));
 	prog = argv[0];
-	while ((ch = getopt(argc, argv, "vo:")) != -1) {
+	while ((ch = getopt(argc, argv, "vo:s:H:b:")) != -1) {
 			switch (ch) {
                 case 'v':
                     verbose = 1;
                     break;
 			    case 'o':
 					sav_fn = optarg;
+					break;
+			    case 's':
+					opt_sp = strtol(optarg, NULL, 0);	/* 0 prefix: octal, as in MACRO-11 */
+					break;
+			    case 'b':
+					opt_base = strtol(optarg, NULL, 0);
+					break;
+			    case 'H':
+					opt_high = strtol(optarg, NULL, 0);
 					break;
 			    case '?':
 			    default:
@@ -102,6 +118,26 @@ int main(int argc, char** argv)
             P_ERR(prog, lda_fn);
 			exit(2);
 	}
+    /* The linked a.out (magic 0407) can be used directly, so that no LDA tool is needed:
+       the text and data follow the 16-byte header, the header has the entry (start) address
+       and the size of .bss, but not the load address (-b, default 01000). */
+    if (pread(fd, ah, sizeof(ah), 0) == sizeof(ah) && ah[0] == 0407) {
+        int n = ah[1] + ah[2];
+        memset(buf, 0, sizeof(buf));
+        if (opt_base + n + ah[3] > (long)sizeof(buf) ||
+            pread(fd, buf + opt_base, n, sizeof(ah)) != n) {
+            fprintf(stderr, "%s: %s: bad a.out\n", prog, lda_fn);
+            exit(3);
+        }
+        is_aout = 1;
+        hi = opt_base + n;
+        start = ah[5];
+        if (opt_base + n + ah[3] > opt_high)
+            opt_high = opt_base + n + ah[3];        /* .bss is in the high limit, not in the file */
+        if (verbose)
+            printf("[I] a.out: text %d data %d bss %d entry 0%o at 0%lo\n", ah[1], ah[2], ah[3], ah[5], opt_base);
+        goto image_done;
+    }
     if ((rc = read_hdr(fd, &hdr)) < 0) {
         exit_code = 3;
 		goto l_exit;
@@ -119,7 +155,8 @@ int main(int argc, char** argv)
         read(fd, buf + offs, blk_sz);
         if (verbose)
             printf("[I] read at offs %05o %d bytes\n", offs, blk_sz);
-        sav_size += blk_sz;
+        if (offs + blk_sz > hi)
+            hi = offs + blk_sz;
         read(fd, &csum0, 1);
         for(int i=0; i< blk_sz; i++) {
             csum += buf[offs+i];
@@ -134,10 +171,21 @@ int main(int argc, char** argv)
             goto l_exit;
         }
     }
-    // set bitmap:
-    blk_n = (sav_size + 0777) / 01000;
+    /* The last LDA block (6 bytes) holds the transfer (start) address. */
+    start = LE2H(hdr.adl, hdr.adh);
+image_done:
+    /* High limit: the end of the loaded image, or -H if that is higher (.bss is not in the LDA). */
+    high = hi;
+    if (opt_high > high)
+        high = opt_high;
+    /* The file holds block 0 (the header) and the image up to hi, in whole 512-byte blocks. */
+    sav_size = (hi + 0777) & ~0777;
+    /* Bitmap (locations 0360-0377): one bit per 512-byte block of memory, bit 7 of byte 0360 is
+       locations 0-0777; set for every block up to the high limit. */
+    blk_n = (high + 0777) / 01000;
     if (verbose) {
-        printf("[I] %s size is %d (%d blocks)\n", sav_fn, sav_size, blk_n);
+        printf("[I] %s: start 0%o sp 0%lo high 0%o, %d bytes in the file, %d blocks in the bitmap\n",
+               sav_fn, start, opt_sp, high, sav_size, blk_n);
     }
     blk_f = blk_n / 8;
     blk_r = blk_n % 8;
@@ -147,12 +195,12 @@ int main(int argc, char** argv)
     if (blk_r != 0) {
         bmap[idx] = 0377 ^ ((1<<(8-blk_r))-1);
     }
-    /* 040 Program’s relative start address */
-    sav_hdr[020] = 01000;
+    /* 040 Program's relative start address: the transfer address of the LDA */
+    sav_hdr[020] = start;
     /* 042 Initial location of stack pointer (changed by /M option) */
-    sav_hdr[021] = LE2H(hdr.adl, hdr.adh);
-    /* 050 Program’s high limit */
-    sav_hdr[024] = sav_size;
+    sav_hdr[021] = opt_sp;
+    /* 050 Program's high limit */
+    sav_hdr[024] = high;
     close(fd);
     fd = creat(sav_fn, 0644); // O_WRONLY|O_CREAT);
     if (fd < 0) {

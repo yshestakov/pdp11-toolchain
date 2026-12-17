@@ -5,7 +5,8 @@ CC:=pdp11-aout-gcc
 # built from sources
 # SIMH := ../simh/BIN/pdp11
 
-all:	lda2sav crt0lda.o crt0rt.o hello.lda hello.hex hello.sav
+# hello.lda needs bin2load (not GNU); hello.sav does not: lda2sav reads the linked a.out
+all:	lda2sav crt0lda.o crt0rt.o hello.hex hello.sav
 
 savbmap:	savbmap.c
 	gcc -o savbmap savbmap.c
@@ -29,7 +30,8 @@ lda2sav:	lda2sav.c
 %.lda:	%.out
 	bin2load -v -a -f $< -o $@
 
-hello.sav:	hello.lda
+# .SAV straight from the linked a.out: start = its entry, high limit = end of .data + .bss
+hello.sav:	hello.out lda2sav
 	./lda2sav -v -o $@ $<
 
 hello2.sav:	hello2.lda
